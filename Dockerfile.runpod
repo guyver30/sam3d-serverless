@@ -1,0 +1,167 @@
+# ==============================================================================
+# SAM3D API - RunPod Serverless Dockerfile
+# ==============================================================================
+# Build:
+#   docker build --platform linux/amd64 \
+#       --build-arg HF_TOKEN=your_token_here \
+#       -t your-registry/sam3d-runpod:latest \
+#       -f Dockerfile.runpod .
+#
+# Local test:
+#   docker run --gpus all -p 8000:8000 \
+#       -v /path/to/volume:/runpod-volume \
+#       sam3d-runpod:latest
+# ==============================================================================
+
+FROM nvidia/cuda:12.1.0-cudnn8-devel-ubuntu22.04
+
+# Prevent interactive prompts
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1
+
+# ==============================================================================
+# System Dependencies
+# ==============================================================================
+RUN apt-get update && apt-get install -y \
+    python3.10 \
+    python3.10-dev \
+    python3.10-venv \
+    python3-pip \
+    git \
+    curl \
+    wget \
+    libgl1-mesa-glx \
+    libglib2.0-0 \
+    libsm6 \
+    libxext6 \
+    libxrender-dev \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Set Python 3.10 as default
+RUN update-alternatives --install /usr/bin/python python /usr/bin/python3.10 1 && \
+    update-alternatives --install /usr/bin/pip pip /usr/bin/pip3 1
+
+# Upgrade pip
+RUN pip install --upgrade pip setuptools wheel
+
+# ==============================================================================
+# Clone and Setup sam-3d-objects
+# ==============================================================================
+WORKDIR /app
+
+# Clone sam-3d-objects repository
+RUN git clone https://github.com/facebookresearch/sam-3d-objects.git
+
+# Install sam-3d-objects dependencies
+WORKDIR /app/sam-3d-objects
+
+# Set pip index URLs for NVIDIA packages
+ENV PIP_EXTRA_INDEX_URL="https://pypi.ngc.nvidia.com https://download.pytorch.org/whl/cu121"
+ENV PIP_FIND_LINKS="https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.5.1_cu121.html"
+
+# Install in stages to handle dependencies
+RUN pip install --no-cache-dir -e '.[dev]' || true
+RUN pip install --no-cache-dir -e '.[p3d]' || true
+RUN pip install --no-cache-dir -e '.[inference]' || true
+
+# Apply patches if available
+RUN if [ -f "./patching/hydra" ]; then chmod +x ./patching/hydra && ./patching/hydra; fi
+
+# ==============================================================================
+# Download Model Checkpoints
+# ==============================================================================
+ARG HF_TOKEN
+ENV HF_TOKEN=${HF_TOKEN}
+
+RUN pip install --no-cache-dir 'huggingface-hub[cli]<1.0'
+
+# Download SAM-3D-objects checkpoints
+RUN mkdir -p checkpoints && \
+    if [ -n "$HF_TOKEN" ]; then \
+        huggingface-cli download \
+            --repo-type model \
+            --local-dir checkpoints/hf-download \
+            --token ${HF_TOKEN} \
+            facebook/sam-3d-objects && \
+        mv checkpoints/hf-download/checkpoints checkpoints/hf && \
+        rm -rf checkpoints/hf-download; \
+    else \
+        echo "WARNING: HF_TOKEN not provided, skipping checkpoint download"; \
+    fi
+
+# ==============================================================================
+# Pre-cache SAM 2 Model from HuggingFace
+# ==============================================================================
+RUN pip install --no-cache-dir transformers==4.57.3
+
+# Pre-download SAM 2 model weights
+RUN python -c "from transformers import Sam2Processor, Sam2Model; \
+    print('Downloading SAM 2 model...'); \
+    Sam2Processor.from_pretrained('facebook/sam2.1-hiera-large'); \
+    Sam2Model.from_pretrained('facebook/sam2.1-hiera-large'); \
+    print('SAM 2 model cached successfully')"
+
+# ==============================================================================
+# Install Application Dependencies
+# ==============================================================================
+WORKDIR /app
+
+# Copy requirements first for caching
+COPY requirements.txt .
+
+# Install requirements
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Install runpod SDK
+RUN pip install --no-cache-dir runpod
+
+# Install nvdiffrast for rendering
+RUN pip install --no-cache-dir git+https://github.com/NVlabs/nvdiffrast.git --no-build-isolation
+
+# Install imageio for GIF generation
+RUN pip install --no-cache-dir imageio
+
+# ==============================================================================
+# Copy Handler Code
+# ==============================================================================
+COPY runpod_handler.py .
+COPY generate_3d_subprocess.py .
+
+# ==============================================================================
+# Environment Configuration
+# ==============================================================================
+# CUDA configuration
+ENV CUDA_HOME=/usr/local/cuda
+ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH}
+ENV PATH=/usr/local/cuda/bin:${PATH}
+
+# spconv configuration (critical for stability)
+ENV SPCONV_TUNE_DEVICE=0
+ENV SPCONV_ALGO_TIME_LIMIT=100
+ENV LIDRA_SKIP_INIT=true
+ENV TORCH_CUDA_ARCH_LIST=all
+
+# Thread limits
+ENV OMP_NUM_THREADS=4
+ENV OPENBLAS_NUM_THREADS=4
+ENV MKL_NUM_THREADS=4
+ENV VECLIB_MAXIMUM_THREADS=4
+ENV NUMEXPR_NUM_THREADS=4
+
+# SAM3D paths
+ENV SAM3D_NOTEBOOK_PATH=/app/sam-3d-objects/notebook
+ENV SAM3D_CONFIG_PATH=/app/sam-3d-objects/checkpoints/hf/pipeline.yaml
+
+# RunPod volume path
+ENV RUNPOD_VOLUME_PATH=/runpod-volume
+
+# ==============================================================================
+# Create volume mount point
+# ==============================================================================
+RUN mkdir -p /runpod-volume
+
+# ==============================================================================
+# Entrypoint
+# ==============================================================================
+CMD ["python", "-u", "runpod_handler.py"]

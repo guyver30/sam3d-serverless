@@ -408,11 +408,21 @@ def main():
     output_ply_path = sys.argv[4]
     assets_dir = sys.argv[5]
 
+    # Check if running in RunPod mode
+    is_runpod_mode = os.environ.get("RUNPOD_MODE") == "1"
+    runpod_volume_path = os.environ.get("RUNPOD_VOLUME_PATH", "/runpod-volume")
+
+    # In RunPod mode, use volume path for assets
+    if is_runpod_mode:
+        assets_dir = runpod_volume_path
+        print(f"[Subprocess] RunPod mode enabled, using volume: {assets_dir}")
+
     try:
         # Import sam3d_inference here (fresh import in subprocess)
-        sam3d_notebook_path = "./sam-3d-objects/notebook"
+        # Check environment variable first, then fallback to common paths
+        sam3d_notebook_path = os.environ.get("SAM3D_NOTEBOOK_PATH", "./sam-3d-objects/notebook")
 
-        if not sam3d_notebook_path or not os.path.exists(sam3d_notebook_path):
+        if not os.path.exists(sam3d_notebook_path):
             # Try common locations (parent directory first since API is inside sam-3d-objects)
             script_dir = os.path.dirname(os.path.abspath(__file__))
             parent_dir = os.path.dirname(script_dir)
@@ -421,6 +431,7 @@ def main():
                     parent_dir, "notebook"
                 ),  # Parent dir (sam-3d-objects/notebook)
                 "../notebook",
+                "/app/sam-3d-objects/notebook",  # RunPod container path
                 "/workspace/sam-3d-objects/notebook",
                 "/workspace/notebook",
                 os.path.expanduser("~/sam-3d-objects/notebook"),
@@ -431,7 +442,7 @@ def main():
                     sam3d_notebook_path = path
                     break
 
-            if not sam3d_notebook_path or not os.path.exists(sam3d_notebook_path):
+            if not os.path.exists(sam3d_notebook_path):
                 error_msg = (
                     f"Sam-3d-objects notebook path not found. Tried:\n"
                     + "\n".join(f"  - {p}" for p in possible_paths)
@@ -447,11 +458,16 @@ def main():
             render_video,
         )
 
-        # Use fixed pipeline config path (no search or environment variable)
-        config_path = "./sam-3d-objects/checkpoints/hf/pipeline.yaml"
+        # Use environment variable or fallback to default config path
+        config_path = os.environ.get("SAM3D_CONFIG_PATH", "./sam-3d-objects/checkpoints/hf/pipeline.yaml")
 
         if not os.path.exists(config_path):
-            raise ImportError(f"Sam-3d-objects config not found at {config_path}")
+            # Try RunPod container path
+            alt_path = "/app/sam-3d-objects/checkpoints/hf/pipeline.yaml"
+            if os.path.exists(alt_path):
+                config_path = alt_path
+            else:
+                raise ImportError(f"Sam-3d-objects config not found at {config_path} or {alt_path}")
 
         print(f"[Subprocess] Loading Sam-3d-objects from {config_path}...")
 
@@ -1066,6 +1082,21 @@ def main():
         except Exception as e:
             print(f"[Subprocess] ⚠ Warning: Could not save PLY to assets: {e}")
 
+        # Output JSON result for RunPod mode
+        if is_runpod_mode:
+            import time
+            runpod_result = {
+                "success": True,
+                "ply_path": os.path.join(assets_dir, ply_filename) if ply_filename else None,
+                "glb_path": os.path.join(assets_dir, mesh_filename) if mesh_filename else None,
+                "gif_path": os.path.join(assets_dir, ply_filename.replace(".ply", ".gif")) if ply_filename else None,
+                "inference_time": inference_time if 'inference_time' in dir() else None,
+                "gpu_memory_peak_gb": gpu_mem_used if 'gpu_mem_used' in dir() else None,
+            }
+            print("RUNPOD_JSON_START")
+            print(json.dumps(runpod_result))
+            print("RUNPOD_JSON_END")
+
         print("SUCCESS")
 
     except Exception as e:
@@ -1073,6 +1104,14 @@ def main():
         import traceback
 
         traceback.print_exc()
+
+        # Output error JSON for RunPod mode
+        if 'is_runpod_mode' in dir() and is_runpod_mode:
+            error_result = {"success": False, "error": str(e)}
+            print("RUNPOD_JSON_START")
+            print(json.dumps(error_result))
+            print("RUNPOD_JSON_END")
+
         sys.exit(1)
 
 
